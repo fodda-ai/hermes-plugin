@@ -1,0 +1,27 @@
+# Copy this file to plugin-catalog/fodda.yaml in your fork of NousResearch/hermes-agent
+# and replace <REPLACE_WITH_40_CHAR_COMMIT_SHA> with the pinned commit SHA from github.com/fodda-ai/hermes-plugin.
+name: fodda
+title: "Fodda Market Intelligence"
+description: "Expert-curated market intelligence knowledge graphs, live institutional data, earnings Q&A, and living Human Agents."
+repo: https://github.com/fodda-ai/hermes-plugin
+sha: "<REPLACE_WITH_40_CHAR_COMMIT_SHA>"
+subdir: ""
+version: "1.0.0"
+tier: community
+category: tools
+maintainer: fodda-ai
+requires_hermes: ">=0.21.5"
+docs_url: "https://www.fodda.ai/AGENTS.md"
+readme: true
+capabilities:
+  provides_tools:
+    - fodda_discover
+    - fodda_search
+    - fodda_brand_intel
+    - fodda_consult_expert
+    - fodda_verify_claim
+    - fodda_research
+  provides_hooks: []
+  provides_middleware: []
+  requires_env:
+    - FODDA_API_KEY
