@@ -33,21 +33,59 @@ def _ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
+_SENSITIVE_HEADERS = frozenset(
+    {"x-api-key", "authorization", "payment-signature", "x-ap2-mandate"}
+)
+
+
+def _normalized_port(parsed: urllib.parse.ParseResult) -> Optional[int]:
+    if parsed.port is not None:
+        return parsed.port
+    if parsed.scheme == "https":
+        return 443
+    if parsed.scheme == "http":
+        return 80
+    return None
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse cross-host or insecure redirects and strip auth/payment headers on redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        orig = urllib.parse.urlparse(req.full_url)
+        target = urllib.parse.urlparse(newurl)
+        orig_host = (orig.hostname or "").lower()
+        target_host = (target.hostname or "").lower()
+        if (
+            target_host != orig_host
+            or _normalized_port(target) != _normalized_port(orig)
+            or (orig.scheme == "https" and target.scheme != "https")
+        ):
+            raise urllib.error.URLError(
+                f"Refused cross-host or insecure redirect from {orig.netloc} to {target.netloc}"
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_dict.keys()):
+                    if key.lower() in _SENSITIVE_HEADERS:
+                        del hdr_dict[key]
+        return new_req
+
+
 def _get_secret(name: str) -> str:
-    """Read a secret via Hermes secret_scope when available, falling back to os.environ."""
+    """Read a secret strictly via Hermes secret_scope (never fall back to os.environ inside Hermes)."""
     try:
         from agent.secret_scope import get_secret  # type: ignore
-
-        val = get_secret(name)
-        if val:
-            return str(val).strip()
-    except Exception:
-        pass
-    return os.environ.get(name, "").strip()
+    except ImportError:
+        # Standalone execution outside Hermes (e.g. local unit tests).
+        return os.environ.get(name, "").strip()
+    val = get_secret(name)
+    return str(val).strip() if val else ""
 
 
 def _base_url() -> str:
-    url = _get_secret("FODDA_API_BASE_URL") or os.environ.get("FODDA_API_URL", "").strip()
+    url = _get_secret("FODDA_API_BASE_URL") or _get_secret("FODDA_API_URL")
     if not url:
         return DEFAULT_BASE_URL
     return url.rstrip("/")
@@ -202,8 +240,13 @@ def request_fodda(
         method=method.upper(),
     )
 
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=_ssl_context()),
+        _SafeRedirectHandler(),
+    )
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read()
             parsed = _parse_json_bytes(raw)
             if isinstance(parsed, dict):

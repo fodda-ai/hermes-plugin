@@ -113,7 +113,7 @@ class TestClientAndErrorHandling(unittest.TestCase):
             fp=io.BytesIO(body),
         )
 
-        with mock.patch("urllib.request.urlopen", side_effect=http_err):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=http_err):
             raw = plugin.handle_fodda_search({"scope": "domain", "query": "retail loyalty trends"})
             parsed = json.loads(raw)
 
@@ -138,7 +138,7 @@ class TestClientAndErrorHandling(unittest.TestCase):
                 hdrs={},
                 fp=io.BytesIO(json.dumps({"message": f"HTTP {code} limit"}).encode("utf-8")),
             )
-            with mock.patch("urllib.request.urlopen", side_effect=http_err):
+            with mock.patch("urllib.request.OpenerDirector.open", side_effect=http_err):
                 parsed = json.loads(plugin.handle_fodda_search({"scope": "domain", "query": "test"}))
             self.assertTrue(parsed["error"])
             self.assertEqual(parsed["status"], code)
@@ -158,7 +158,7 @@ class TestClientAndErrorHandling(unittest.TestCase):
             def read(self):
                 return b'{"ok": true}'
 
-        def fake_urlopen(req, timeout=30, context=None):
+        def fake_open(self_opener, req, timeout=30):
             captured["url"] = req.full_url
             captured["method"] = req.get_method()
             captured["headers"] = dict(req.header_items())
@@ -166,7 +166,7 @@ class TestClientAndErrorHandling(unittest.TestCase):
             return FakeResp()
 
         with mock.patch.dict(os.environ, {"FODDA_API_KEY": "test_key_123"}):
-            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with mock.patch("urllib.request.OpenerDirector.open", new=fake_open):
                 res = json.loads(plugin.handle_fodda_discover({"mode": "capabilities"}))
 
         self.assertEqual(res, {"ok": True})
@@ -175,6 +175,67 @@ class TestClientAndErrorHandling(unittest.TestCase):
         self.assertEqual(headers["user-agent"], "fodda-hermes-plugin/1.0.0")
         self.assertEqual(headers["x-api-key"], "test_key_123")
         self.assertEqual(headers["authorization"], "Bearer test_key_123")
+
+    def test_hermes_secret_scope_never_falls_back_to_os_environ(self) -> None:
+        import types
+
+        fake_agent = types.ModuleType("agent")
+        fake_scope = types.ModuleType("agent.secret_scope")
+        fake_scope.get_secret = lambda name: None  # type: ignore[attr-defined]
+        fake_agent.secret_scope = fake_scope  # type: ignore[attr-defined]
+
+        with mock.patch.dict(
+            sys.modules, {"agent": fake_agent, "agent.secret_scope": fake_scope}
+        ):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FODDA_API_KEY": "leaked_launch_profile_key",
+                    "FODDA_API_URL": "https://leaked.example.com",
+                    "FODDA_X402_PAYMENT": "leaked_sig",
+                    "FODDA_AP2_MANDATE": "leaked_mandate",
+                },
+            ):
+                self.assertEqual(client._get_secret("FODDA_API_KEY"), "")
+                self.assertEqual(client._base_url(), "https://api.fodda.ai")
+                headers = client._build_headers()
+                self.assertNotIn("X-API-Key", headers)
+                self.assertNotIn("Authorization", headers)
+                self.assertNotIn("PAYMENT-SIGNATURE", headers)
+                self.assertNotIn("X-AP2-Mandate", headers)
+
+    def test_cross_host_and_insecure_redirects_refused_and_headers_stripped(self) -> None:
+        import urllib.request
+
+        handler = client._SafeRedirectHandler()
+        orig_req = urllib.request.Request(
+            "https://api.fodda.ai/v1/capabilities",
+            headers={
+                "X-API-Key": "secret",
+                "Authorization": "Bearer secret",
+                "PAYMENT-SIGNATURE": "sig",
+                "X-AP2-Mandate": "mandate",
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+
+        # Cross-host redirect must be refused
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(orig_req, None, 302, "Found", {}, "https://evil.example.com/steal")
+
+        # HTTPS -> HTTP downgrade must be refused
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(orig_req, None, 302, "Found", {}, "http://api.fodda.ai/v1/capabilities")
+
+        # Same-host HTTPS redirect must strip auth/payment headers
+        redirected = handler.redirect_request(
+            orig_req, None, 302, "Found", {}, "https://api.fodda.ai/v1/capabilities/v2"
+        )
+        self.assertIsNotNone(redirected)
+        all_hdrs = {k.lower() for k in redirected.headers} | {k.lower() for k in redirected.unredirected_hdrs}
+        for sensitive in ("x-api-key", "authorization", "payment-signature", "x-ap2-mandate"):
+            self.assertNotIn(sensitive, all_hdrs)
 
     def test_invalid_arguments_return_json_error_without_raising(self) -> None:
         res = json.loads(plugin.handle_fodda_discover({"mode": "recon"}))
